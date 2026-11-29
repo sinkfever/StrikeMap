@@ -25,6 +25,7 @@ MarkupSafe==3.0.4
 multiprocess==0.70.19
 narwhals==2.29.0
 nest-asyncio==1.6.0
+numpy==2.5.5
 packaging==26.3
 plotly==7.1.0
 psutil==7.2.2
