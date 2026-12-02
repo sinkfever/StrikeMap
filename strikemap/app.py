@@ -5,7 +5,7 @@ import dash
 from dash import Dash, dcc, html, Input, Output, State, callback
 
 import plotly
-# import plotly.express as px
+import plotly.express as px
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
@@ -17,9 +17,11 @@ import time
 
 load_dotenv()
 
+
+
 client = easy_client(
-        api_key = os.getenv('SCHWAB_API_KEY'),
-        app_secret = os.getenv('SCHWAB_API_SECRET'),
+        api_key = os.getenv('SCHWAB_APP_KEY'),
+        app_secret = os.getenv('SCHWAB_APP_SECRET'),
         callback_url = 'https://127.0.0.1:8182',
         token_path = os.getenv('SCHWAB_TOKEN_PATH')
 )
@@ -37,8 +39,7 @@ def pull_option_chain(client, ticker, strike_count = STRIKE_COUNT, from_date = d
     ).json()
 
 
-def get_option_data(data, ticker, side, single_data=False, strike_target=0):
-    chain = pull_option_chain(client, ticker)
+def get_option_data(chain, data, ticker, side, single_data=False, strike_target=0):
     data_points = dict()
     if side == 'c':
         for date in chain['callExpDateMap']:
@@ -76,6 +77,12 @@ def get_option_data(data, ticker, side, single_data=False, strike_target=0):
 # DO NOT make the strike axis dynamic, as it can shift between each data set.
 
 
+# Implied Volatility Flow
+# Track the change in IV% per second at each strike.
+# Remember to keep units consistent, if keeping it in regular base form (30.43, 21.83, etc.)
+#   keep the unit change same, it is probably recommended to represent it like this
+#   as no further math work is being used with the IV *for now*
+
 app = dash.Dash(__name__)
 app.layout = html.Div(
         [
@@ -85,7 +92,8 @@ app.layout = html.Div(
                 interval = 1000,
                 n_intervals = 0
             ),
-            dcc.Store(id='prev-volume', storage_type='memory')
+            dcc.Store(id='prev-volume', storage_type='memory'),
+            dcc.Store(id='prev-volatility', storage_type='memory')
         ]
 )
 
@@ -103,39 +111,77 @@ app.layout = html.Div(
 #   and bearish strategies, but it's worth checking for hidden correlations
 #   
 
-def compute_volume_flow(cur_vol, prev_vol, elapsed_time):
-    cur_vol_series = pd.Series(cur_vol)
-    prev_vol_series = pd.Series(prev_vol)
-    cur_vol_series.index = cur_vol_series.index.astype(float)
-    prev_vol_series.index = prev_vol_series.index.astype(float)
-    return ((cur_vol_series - prev_vol_series).dropna() / elapsed_time).sort_index()
-
+def compute_flow(cur, prev, elapsed_time):
+    cur_series = pd.Series(cur)
+    prev_series = pd.Series(prev)
+    cur_series.index = cur_series.index.astype(float)
+    prev_series.index = prev_series.index.astype(float)
+    return ((cur_series - prev_series).dropna() / elapsed_time).sort_index()
 
 @app.callback(
         Output('graph', 'figure'),
         Output('prev-volume', 'data'),
+        Output('prev-volatility', 'data'),
         Input('interval-component', "n_intervals"),
-        State('prev-volume', 'data')
+        State('prev-volume', 'data'),
+        State('prev-volatility', 'data')
 )
 
-def update_graph(n, prev_volume):
-    fig = make_subplots(rows=1, cols=2, shared_yaxes=True)
+def update_graph(n, prev_volume, prev_volatility):
+    fig = make_subplots(rows=2, cols=2, shared_yaxes=True, subplot_titles=(
+            "Call Volume Flow",
+            "Put Volume Flow",
+            "Call IV% Rate of Change",
+            "Put IV% Rate of Change"
+        )
+    )
+
+    chain_data = pull_option_chain(client, TICKER)
 
     current_volume = {
-        'c': get_option_data(data='totalVolume', ticker=TICKER, side='c'),
-        'p': get_option_data(data='totalVolume', ticker=TICKER, side='p'),
+        'c': get_option_data(chain_data, data='totalVolume', ticker=TICKER, side='c'),
+        'p': get_option_data(chain_data, data='totalVolume', ticker=TICKER, side='p')
+    }
+
+    current_volatility = {
+        'c': get_option_data(chain_data, data='volatility', ticker=TICKER, side='c'),
+        'p': get_option_data(chain_data, data='volatility', ticker=TICKER, side='p'), 
     }
 
     if not prev_volume or 'c' not in prev_volume or 'p' not in prev_volume:
-        return fig, current_volume
+        return fig, current_volume, current_volatility
 
-    rate_of_change = compute_volume_flow(current_volume['c'], prev_volume['c'], 1)
-    fig.add_trace(go.Bar(x=rate_of_change.index, y=rate_of_change.values), row=1, col=1)
+    print('================================================\n')
 
-    rate_of_change = compute_volume_flow(current_volume['p'], prev_volume['p'], 1)
-    fig.add_trace(go.Bar(x=rate_of_change.index, y=rate_of_change.values), row=1, col=2)
+    vol_rate_of_change = compute_flow(current_volume['c'], prev_volume['c'], 1)
+    fig.add_trace(go.Bar(x=vol_rate_of_change.index, y=vol_rate_of_change.values, name='Calls'), row=1, col=1)
+    print(f'Call Volume RoC: {np.average(vol_rate_of_change)} contracts per second')
 
-    return fig, current_volume
+    vol_rate_of_change = compute_flow(current_volume['p'], prev_volume['p'], 1)
+    fig.add_trace(go.Bar(x=vol_rate_of_change.index, y=vol_rate_of_change.values, name='Puts'), row=1, col=2)
+    print(f'Put Volume RoC: {np.average(vol_rate_of_change)} contracts per second')
+
+    iv_rate_of_change = compute_flow(current_volatility['c'], prev_volatility['c'], 1)
+    fig.add_trace(go.Bar(x=iv_rate_of_change.index, y=iv_rate_of_change.values, name='Calls'), row=2, col=1)
+    print(f'Call IV% RoC: {np.average(iv_rate_of_change)} points per second')
+
+    iv_rate_of_change = compute_flow(current_volatility['p'], prev_volatility['p'], 1)
+    fig.add_trace(go.Bar(x=iv_rate_of_change.index, y=iv_rate_of_change.values, name='Puts'), row=2, col=2)
+    print(f'Put IV% RoC: {np.average(iv_rate_of_change)} points per second')
+
+    print('================================================\n')
+
+    fig.update_layout(height=800)
+    
+    fig.update_layout(
+        font=dict(
+        family="Courier New, monospace",
+        size=15,  # Set the font size here
+    )
+)
+    fig.add_vline(x=chain_data['underlyingPrice'], line_dash='dash')
+
+    return fig, current_volume, current_volatility
 
 if __name__ == '__main__':
     app.run(debug=True)
